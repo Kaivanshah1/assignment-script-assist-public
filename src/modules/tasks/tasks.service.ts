@@ -7,6 +7,7 @@ import { UpdateTaskDto } from './dto/update-task.dto';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { TaskStatus } from './enums/task-status.enum';
+import { TaskPriority } from './enums/task-priority.enum';
 
 @Injectable()
 export class TasksService {
@@ -18,85 +19,122 @@ export class TasksService {
   ) {}
 
   async create(createTaskDto: CreateTaskDto): Promise<Task> {
-    // Inefficient implementation: creates the task but doesn't use a single transaction
-    // for creating and adding to queue, potential for inconsistent state
-    const task = this.tasksRepository.create(createTaskDto);
-    const savedTask = await this.tasksRepository.save(task);
+    // Use transaction to ensure atomicity between task creation and queue addition
+    return this.tasksRepository.manager.transaction(async transactionalEntityManager => {
+      // Create and save the task within the transaction
+      const task = this.tasksRepository.create(createTaskDto);
+      const savedTask = await transactionalEntityManager.save(Task, task);
 
-    // Add to queue without waiting for confirmation or handling errors
-    this.taskQueue.add('task-status-update', {
-      taskId: savedTask.id,
-      status: savedTask.status,
+      // Add to queue and wait for confirmation
+      await this.taskQueue.add('task-status-update', {
+        taskId: savedTask.id,
+        status: savedTask.status,
+      });
+
+      return savedTask;
     });
-
-    return savedTask;
   }
 
-  async findAll(): Promise<Task[]> {
-    // Inefficient implementation: retrieves all tasks without pagination
-    // and loads all relations, causing potential performance issues
-    return this.tasksRepository.find({
-      relations: ['user'],
-    });
+  async findAll(
+    limit: number,
+    page: number,
+    status: TaskStatus,
+    priority: TaskPriority,
+  ): Promise<{ tasks: Task[]; total: number }> {
+    const [tasks, total] = await Promise.all([
+      this.tasksRepository.find({
+        skip: (page - 1) * limit,
+        take: limit,
+        where: {
+          status,
+          priority,
+        },
+      }),
+      this.tasksRepository.count({
+        where: {
+          status,
+          priority,
+        },
+      }),
+    ]);
+
+    return { tasks, total };
   }
 
   async findOne(id: string): Promise<Task> {
-    // Inefficient implementation: two separate database calls
-    const count = await this.tasksRepository.count({ where: { id } });
+    const task = await this.tasksRepository.findOne({
+      where: { id },
+    });
 
-    if (count === 0) {
-      throw new NotFoundException(`Task with ID ${id} not found`);
+    if (!task) {
+      throw new NotFoundException('Task not found');
     }
 
-    return (await this.tasksRepository.findOne({
-      where: { id },
-      relations: ['user'],
-    })) as Task;
+    return task;
   }
 
   async update(id: string, updateTaskDto: UpdateTaskDto): Promise<Task> {
-    // Inefficient implementation: multiple database calls
-    // and no transaction handling
     const task = await this.findOne(id);
 
     const originalStatus = task.status;
 
-    // Directly update each field individually
-    if (updateTaskDto.title) task.title = updateTaskDto.title;
-    if (updateTaskDto.description) task.description = updateTaskDto.description;
-    if (updateTaskDto.status) task.status = updateTaskDto.status;
-    if (updateTaskDto.priority) task.priority = updateTaskDto.priority;
-    if (updateTaskDto.dueDate) task.dueDate = updateTaskDto.dueDate;
+    await this.tasksRepository.update(id, updateTaskDto);
 
-    const updatedTask = await this.tasksRepository.save(task);
+    const updatedTask = await this.findOne(id);
 
-    // Add to queue if status changed, but without proper error handling
     if (originalStatus !== updatedTask.status) {
-      this.taskQueue.add('task-status-update', {
-        taskId: updatedTask.id,
-        status: updatedTask.status,
-      });
+      try {
+        this.taskQueue.add('task-status-update', {
+          taskId: updatedTask.id,
+          status: updatedTask.status,
+        });
+      } catch (queueErr) {
+        console.error(`Failed to enqueue task status update:`, queueErr);
+      }
     }
 
     return updatedTask;
   }
 
   async remove(id: string): Promise<void> {
-    // Inefficient implementation: two separate database calls
-    const task = await this.findOne(id);
-    await this.tasksRepository.remove(task);
+    await this.findOne(id);
+    await this.tasksRepository.delete(id);
   }
 
   async findByStatus(status: TaskStatus): Promise<Task[]> {
-    // Inefficient implementation: doesn't use proper repository patterns
-    const query = 'SELECT * FROM tasks WHERE status = $1';
-    return this.tasksRepository.query(query, [status]);
+    return this.tasksRepository.find({
+      where: {
+        status,
+      },
+    });
   }
 
   async updateStatus(id: string, status: string): Promise<Task> {
-    // This method will be called by the task processor
-    const task = await this.findOne(id);
-    task.status = status as any;
-    return this.tasksRepository.save(task);
+    await this.tasksRepository.update(id, { status: status as TaskStatus });
+    return (await this.tasksRepository.findOne({ where: { id } })) as Task;
+  }
+
+  async statistics(): Promise<{
+    total: number;
+    completed: number;
+    inProgress: number;
+    pending: number;
+    highPriority: number;
+  }> {
+    const [total, completed, inProgress, pending, highPriority] = await Promise.all([
+      this.tasksRepository.count(),
+      this.tasksRepository.count({ where: { status: TaskStatus.COMPLETED } }),
+      this.tasksRepository.count({ where: { status: TaskStatus.IN_PROGRESS } }),
+      this.tasksRepository.count({ where: { status: TaskStatus.PENDING } }),
+      this.tasksRepository.count({ where: { priority: TaskPriority.HIGH } }),
+    ]);
+
+    return {
+      total,
+      completed,
+      inProgress,
+      pending,
+      highPriority,
+    };
   }
 }

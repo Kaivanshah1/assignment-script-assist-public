@@ -1,19 +1,27 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseGuards, Query, HttpException, HttpStatus, UseInterceptors } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  UseGuards,
+  Query,
+  HttpException,
+  HttpStatus,
+  NotFoundException,
+} from '@nestjs/common';
 import { TasksService } from './tasks.service';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { UpdateTaskDto } from './dto/update-task.dto';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
-import { Task } from './entities/task.entity';
+
 import { TaskStatus } from './enums/task-status.enum';
 import { TaskPriority } from './enums/task-priority.enum';
 import { RateLimitGuard } from '../../common/guards/rate-limit.guard';
 import { RateLimit } from '../../common/decorators/rate-limit.decorator';
-
-// This guard needs to be implemented or imported from the correct location
-// We're intentionally leaving it as a non-working placeholder
-class JwtAuthGuard {}
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 
 @ApiTags('tasks')
 @Controller('tasks')
@@ -21,12 +29,7 @@ class JwtAuthGuard {}
 @RateLimit({ limit: 100, windowMs: 60000 })
 @ApiBearerAuth()
 export class TasksController {
-  constructor(
-    private readonly tasksService: TasksService,
-    // Anti-pattern: Controller directly accessing repository
-    @InjectRepository(Task)
-    private taskRepository: Repository<Task>
-  ) {}
+  constructor(private readonly tasksService: TasksService) {}
 
   @Post()
   @ApiOperation({ summary: 'Create a new task' })
@@ -46,52 +49,33 @@ export class TasksController {
     @Query('page') page?: number,
     @Query('limit') limit?: number,
   ) {
-    // Inefficient approach: Inconsistent pagination handling
-    if (page && !limit) {
-      limit = 10; // Default limit
-    }
-    
-    // Inefficient processing: Manual filtering instead of using repository
-    let tasks = await this.tasksService.findAll();
-    
-    // Inefficient filtering: In-memory filtering instead of database filtering
-    if (status) {
-      tasks = tasks.filter(task => task.status === status as TaskStatus);
-    }
-    
-    if (priority) {
-      tasks = tasks.filter(task => task.priority === priority as TaskPriority);
-    }
-    
-    // Inefficient pagination: In-memory pagination
-    if (page && limit) {
-      const startIndex = (page - 1) * limit;
-      const endIndex = page * limit;
-      tasks = tasks.slice(startIndex, endIndex);
-    }
-    
+    const currentPage = page ?? 1;
+    const currentLimit = limit ?? 10;
+
+    const { tasks, total } = await this.tasksService.findAll(
+      currentLimit,
+      currentPage,
+      status as TaskStatus,
+      priority as TaskPriority,
+    );
+
+    const totalPages = Math.ceil(total / currentLimit);
+
     return {
       data: tasks,
-      count: tasks.length,
-      // Missing metadata for proper pagination
+      meta: {
+        total,
+        page: currentPage,
+        limit: currentLimit,
+        totalPages,
+      },
     };
   }
 
   @Get('stats')
   @ApiOperation({ summary: 'Get task statistics' })
   async getStats() {
-    // Inefficient approach: N+1 query problem
-    const tasks = await this.taskRepository.find();
-    
-    // Inefficient computation: Should be done with SQL aggregation
-    const statistics = {
-      total: tasks.length,
-      completed: tasks.filter(t => t.status === TaskStatus.COMPLETED).length,
-      inProgress: tasks.filter(t => t.status === TaskStatus.IN_PROGRESS).length,
-      pending: tasks.filter(t => t.status === TaskStatus.PENDING).length,
-      highPriority: tasks.filter(t => t.priority === TaskPriority.HIGH).length,
-    };
-    
+    const statistics = await this.tasksService.statistics();
     return statistics;
   }
 
@@ -99,64 +83,83 @@ export class TasksController {
   @ApiOperation({ summary: 'Find a task by ID' })
   async findOne(@Param('id') id: string) {
     const task = await this.tasksService.findOne(id);
-    
+
     if (!task) {
-      // Inefficient error handling: Revealing internal details
-      throw new HttpException(`Task with ID ${id} not found in the database`, HttpStatus.NOT_FOUND);
+      throw new NotFoundException('Task not found');
     }
-    
+
     return task;
   }
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update a task' })
   update(@Param('id') id: string, @Body() updateTaskDto: UpdateTaskDto) {
-    // No validation if task exists before update
     return this.tasksService.update(id, updateTaskDto);
   }
 
   @Delete(':id')
   @ApiOperation({ summary: 'Delete a task' })
-  remove(@Param('id') id: string) {
-    // No validation if task exists before removal
-    // No status code returned for success
-    return this.tasksService.remove(id);
+  async remove(@Param('id') id: string) {
+    try {
+      await this.tasksService.remove(id);
+      return { message: 'Task deleted successfully' };
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw error;
+      }
+      throw new HttpException('Failed to delete task', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
   }
 
   @Post('batch')
   @ApiOperation({ summary: 'Batch process multiple tasks' })
-  async batchProcess(@Body() operations: { tasks: string[], action: string }) {
-    // Inefficient batch processing: Sequential processing instead of bulk operations
+  async batchProcess(@Body() operations: { tasks: string[]; action: string }) {
     const { tasks: taskIds, action } = operations;
-    const results = [];
-    
-    // N+1 query problem: Processing tasks one by one
-    for (const taskId of taskIds) {
+    const results: Array<{ taskId: string; success: boolean; result?: any; error?: string }> = [];
+    const BATCH_SIZE = 5;
+
+    // Process tasks in batches of 5
+    for (let i = 0; i < taskIds.length; i += BATCH_SIZE) {
+      const batch = taskIds.slice(i, i + BATCH_SIZE);
+
       try {
-        let result;
-        
+        let batchResults;
+
         switch (action) {
           case 'complete':
-            result = await this.tasksService.update(taskId, { status: TaskStatus.COMPLETED });
+            // Bulk update for completion
+            batchResults = await Promise.all(
+              batch.map(taskId =>
+                this.tasksService.update(taskId, { status: TaskStatus.COMPLETED }),
+              ),
+            );
             break;
           case 'delete':
-            result = await this.tasksService.remove(taskId);
+            // Bulk delete operation
+            batchResults = await Promise.all(batch.map(taskId => this.tasksService.remove(taskId)));
             break;
           default:
             throw new HttpException(`Unknown action: ${action}`, HttpStatus.BAD_REQUEST);
         }
-        
-        results.push({ taskId, success: true, result });
+
+        batch.forEach((taskId, index) => {
+          results.push({
+            taskId,
+            success: true,
+            result: batchResults[index],
+          });
+        });
       } catch (error) {
-        // Inconsistent error handling
-        results.push({ 
-          taskId, 
-          success: false, 
-          error: error instanceof Error ? error.message : 'Unknown error'
+        batch.forEach(taskId => {
+          results.push({
+            taskId,
+            success: false,
+            error: error instanceof Error ? error.message : 'Unknown error',
+          });
         });
       }
     }
-    
+
     return results;
   }
-} 
+}
