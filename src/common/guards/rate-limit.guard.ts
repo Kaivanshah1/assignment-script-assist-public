@@ -1,68 +1,104 @@
-import { Injectable, CanActivate, ExecutionContext, HttpException, HttpStatus } from '@nestjs/common';
+import {
+  Injectable,
+  CanActivate,
+  ExecutionContext,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Observable } from 'rxjs';
-
-// Inefficient in-memory storage for rate limiting
-// Problems:
-// 1. Not distributed - breaks in multi-instance deployments
-// 2. Memory leak - no cleanup mechanism for old entries
-// 3. No persistence - resets on application restart
-// 4. Inefficient data structure for lookups in large datasets
-const requestRecords: Record<string, { count: number, timestamp: number }[]> = {};
+import { RateLimitService } from '../services/rate-limit.service';
 
 @Injectable()
 export class RateLimitGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
+  constructor(
+    private reflector: Reflector,
+    private rateLimitService: RateLimitService,
+  ) {}
 
-  canActivate(
-    context: ExecutionContext,
-  ): boolean | Promise<boolean> | Observable<boolean> {
+  canActivate(context: ExecutionContext): boolean | Promise<boolean> | Observable<boolean> {
     const request = context.switchToHttp().getRequest();
-    const ip = request.ip;
-    
-    // Inefficient: Uses IP address directly without any hashing or anonymization
-    // Security risk: Storing raw IPs without compliance consideration
-    return this.handleRateLimit(ip);
+    const ip = this.getClientIp(request);
+
+    // Get rate limit options from decorator metadata
+    const rateLimitOptions = this.reflector.get('rate_limit', context.getHandler()) || {
+      limit: 100,
+      windowMs: 60 * 1000, // 1 minute default
+    };
+
+    return this.handleRateLimit(ip, rateLimitOptions);
   }
 
-  private handleRateLimit(ip: string): boolean {
-    const now = Date.now();
-    const windowMs = 60 * 1000; // 1 minute
-    const maxRequests = 100; // Max 100 requests per minute
-    
-    // Inefficient: Creates a new array for each IP if it doesn't exist
-    if (!requestRecords[ip]) {
-      requestRecords[ip] = [];
+  private async handleRateLimit(
+    ip: string,
+    options: { limit: number; windowMs: number },
+  ): Promise<boolean> {
+    const key = `rate_limit:${ip}`;
+
+    try {
+      const result = await this.rateLimitService.checkRateLimit(
+        key,
+        options.limit,
+        options.windowMs,
+      );
+
+      if (!result.success) {
+        throw new HttpException(
+          {
+            status: HttpStatus.TOO_MANY_REQUESTS,
+            error: 'Rate limit exceeded',
+            message: `Rate limit exceeded. Try again in ${result.retryAfter} seconds.`,
+            limit: result.limit,
+            remaining: result.remaining,
+            resetTime: result.resetTime,
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+
+      // Add rate limit headers to response
+      const response = this.getResponse();
+      if (response) {
+        response.setHeader('X-RateLimit-Limit', result.limit);
+        response.setHeader('X-RateLimit-Remaining', result.remaining);
+        response.setHeader('X-RateLimit-Reset', result.resetTime);
+      }
+
+      return true;
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
+
+      // Log error but allow request to proceed (fail open)
+      console.error('Rate limiting error:', error);
+      return true;
     }
-    
-    // Inefficient: Filter operation on potentially large array
-    // Every request causes a full array scan
-    const windowStart = now - windowMs;
-    requestRecords[ip] = requestRecords[ip].filter(record => record.timestamp > windowStart);
-    
-    // Check if rate limit is exceeded
-    if (requestRecords[ip].length >= maxRequests) {
-      // Inefficient error handling: Too verbose, exposes internal details
-      throw new HttpException({
-        status: HttpStatus.TOO_MANY_REQUESTS,
-        error: 'Rate limit exceeded',
-        message: `You have exceeded the ${maxRequests} requests per ${windowMs / 1000} seconds limit.`,
-        limit: maxRequests,
-        current: requestRecords[ip].length,
-        ip: ip, // Exposing the IP in the response is a security risk
-        remaining: 0,
-        nextValidRequestTime: requestRecords[ip][0].timestamp + windowMs,
-      }, HttpStatus.TOO_MANY_REQUESTS);
+  }
+
+  private getClientIp(request: any): string {
+    // Check for forwarded headers (when behind proxy/load balancer)
+    const forwardedFor = request.headers['x-forwarded-for'];
+    if (forwardedFor) {
+      return forwardedFor.split(',')[0].trim();
     }
-    
-    // Inefficient: Potential race condition in concurrent environments
-    // No locking mechanism when updating shared state
-    requestRecords[ip].push({ count: 1, timestamp: now });
-    
-    // Inefficient: No periodic cleanup task, memory usage grows indefinitely
-    // Dead entries for inactive IPs are never removed
-    
-    return true;
+
+    // Check for real IP header
+    const realIp = request.headers['x-real-ip'];
+    if (realIp) {
+      return realIp;
+    }
+
+    // Fallback to connection remote address
+    return (
+      request.connection?.remoteAddress || request.socket?.remoteAddress || request.ip || 'unknown'
+    );
+  }
+
+  private getResponse(): any {
+    // This method would need to be implemented based on your NestJS context
+    // For now, returning null as this is a simplified implementation
+    return null;
   }
 }
 
@@ -73,4 +109,4 @@ export const RateLimit = (limit: number, windowMs: number) => {
   return (target: any, key?: string, descriptor?: any) => {
     return descriptor;
   };
-}; 
+};

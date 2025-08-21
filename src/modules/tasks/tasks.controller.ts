@@ -16,7 +16,6 @@ import { TasksService } from './tasks.service';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { UpdateTaskDto } from './dto/update-task.dto';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-
 import { TaskStatus } from './enums/task-status.enum';
 import { TaskPriority } from './enums/task-priority.enum';
 import { RateLimitGuard } from '../../common/guards/rate-limit.guard';
@@ -52,14 +51,12 @@ export class TasksController {
     const currentPage = page ?? 1;
     const currentLimit = limit ?? 10;
 
-    const { tasks, total } = await this.tasksService.findAll(
+    const { tasks, total, totalPages } = await this.tasksService.findAll(
       currentLimit,
       currentPage,
       status as TaskStatus,
       priority as TaskPriority,
     );
-
-    const totalPages = Math.ceil(total / currentLimit);
 
     return {
       data: tasks,
@@ -115,51 +112,6 @@ export class TasksController {
   @ApiOperation({ summary: 'Batch process multiple tasks' })
   async batchProcess(@Body() operations: { tasks: string[]; action: string }) {
     const { tasks: taskIds, action } = operations;
-    const results: Array<{ taskId: string; success: boolean; result?: any; error?: string }> = [];
-    const BATCH_SIZE = 5;
-
-    // Process tasks in batches of 5
-    for (let i = 0; i < taskIds.length; i += BATCH_SIZE) {
-      const batch = taskIds.slice(i, i + BATCH_SIZE);
-
-      try {
-        let batchResults;
-
-        switch (action) {
-          case 'complete':
-            // Bulk update for completion
-            batchResults = await Promise.all(
-              batch.map(taskId =>
-                this.tasksService.update(taskId, { status: TaskStatus.COMPLETED }),
-              ),
-            );
-            break;
-          case 'delete':
-            // Bulk delete operation
-            batchResults = await Promise.all(batch.map(taskId => this.tasksService.remove(taskId)));
-            break;
-          default:
-            throw new HttpException(`Unknown action: ${action}`, HttpStatus.BAD_REQUEST);
-        }
-
-        batch.forEach((taskId, index) => {
-          results.push({
-            taskId,
-            success: true,
-            result: batchResults[index],
-          });
-        });
-      } catch (error) {
-        batch.forEach(taskId => {
-          results.push({
-            taskId,
-            success: false,
-            error: error instanceof Error ? error.message : 'Unknown error',
-          });
-        });
-      }
-    }
-
-    return results;
+    return this.tasksService.batchProcess(taskIds, action);
   }
 }

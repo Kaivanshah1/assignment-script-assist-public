@@ -19,18 +19,13 @@ export class TasksService {
   ) {}
 
   async create(createTaskDto: CreateTaskDto): Promise<Task> {
-    // Use transaction to ensure atomicity between task creation and queue addition
     return this.tasksRepository.manager.transaction(async transactionalEntityManager => {
-      // Create and save the task within the transaction
       const task = this.tasksRepository.create(createTaskDto);
       const savedTask = await transactionalEntityManager.save(Task, task);
-
-      // Add to queue and wait for confirmation
       await this.taskQueue.add('task-status-update', {
         taskId: savedTask.id,
         status: savedTask.status,
       });
-
       return savedTask;
     });
   }
@@ -40,7 +35,7 @@ export class TasksService {
     page: number,
     status: TaskStatus,
     priority: TaskPriority,
-  ): Promise<{ tasks: Task[]; total: number }> {
+  ): Promise<{ tasks: Task[]; total: number; totalPages: number }> {
     const [tasks, total] = await Promise.all([
       this.tasksRepository.find({
         skip: (page - 1) * limit,
@@ -57,8 +52,9 @@ export class TasksService {
         },
       }),
     ]);
+    const totalPages = Math.ceil(total / limit);
 
-    return { tasks, total };
+    return { tasks, total, totalPages };
   }
 
   async findOne(id: string): Promise<Task> {
@@ -136,5 +132,55 @@ export class TasksService {
       pending,
       highPriority,
     };
+  }
+
+  async batchProcess(
+    taskIds: string[],
+    action: string,
+  ): Promise<Array<{ taskId: string; success: boolean; result?: any; error?: string }>> {
+    const results: Array<{ taskId: string; success: boolean; result?: any; error?: string }> = [];
+    const BATCH_SIZE = 5;
+
+    // Process tasks in batches of 5
+    for (let i = 0; i < taskIds.length; i += BATCH_SIZE) {
+      const batch = taskIds.slice(i, i + BATCH_SIZE);
+
+      try {
+        let batchResults;
+
+        switch (action) {
+          case 'complete':
+            // Bulk update for completion
+            batchResults = await Promise.all(
+              batch.map(taskId => this.update(taskId, { status: TaskStatus.COMPLETED })),
+            );
+            break;
+          case 'delete':
+            // Bulk delete operation
+            batchResults = await Promise.all(batch.map(taskId => this.remove(taskId)));
+            break;
+          default:
+            throw new Error(`Unknown action: ${action}`);
+        }
+
+        batch.forEach((taskId, index) => {
+          results.push({
+            taskId,
+            success: true,
+            result: batchResults[index],
+          });
+        });
+      } catch (error) {
+        batch.forEach(taskId => {
+          results.push({
+            taskId,
+            success: false,
+            error: error instanceof Error ? error.message : 'Unknown error',
+          });
+        });
+      }
+    }
+
+    return results;
   }
 }

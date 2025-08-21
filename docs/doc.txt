@@ -1,0 +1,16 @@
+Task module :- 
+Task Service methods improvements: 
+    1) create: In the create method I have added transaction so that it ensures that
+    all database operations are completed or roll back.
+
+    2) findAll: added metadata about the pages which are written and added the pagination logic in database level.
+
+    3) findOne: the error previously shown id which should not be shown to user.
+
+    4) update: add proper error handling logic in the queue functionality.
+
+    5) statistics: added a new method to movie the logic from controller to service.
+
+Task Controller methods improvements: 
+    1) batch: 
+

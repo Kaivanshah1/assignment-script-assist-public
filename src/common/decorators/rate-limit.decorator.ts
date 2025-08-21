@@ -8,7 +8,11 @@ export interface RateLimitOptions {
 }
 
 export const RateLimit = (options: RateLimitOptions) => {
-  // Problem: This decorator doesn't actually enforce rate limiting
-  // It only sets metadata that is never used by the guard
   return SetMetadata(RATE_LIMIT_KEY, options);
-}; 
+};
+
+// Convenience decorators for common rate limit scenarios
+export const RateLimitStrict = () => RateLimit({ limit: 10, windowMs: 60 * 1000 }); // 10 requests per minute
+export const RateLimitModerate = () => RateLimit({ limit: 100, windowMs: 60 * 1000 }); // 100 requests per minute
+export const RateLimitLoose = () => RateLimit({ limit: 1000, windowMs: 60 * 1000 }); // 1000 requests per minute
+export const RateLimitBurst = () => RateLimit({ limit: 50, windowMs: 10 * 1000 }); // 50 requests per 10 seconds
